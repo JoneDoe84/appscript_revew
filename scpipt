@@ -1,0 +1,446 @@
+// 메뉴 추가
+function onOpen() {
+  const ui = SpreadsheetApp.getUi();
+  ui.createMenu('🤖 피드백 관리')
+    .addItem('📱 앱스토어 리뷰 가져오기', 'fetchAppStoreReviews')
+    .addSeparator()
+    .addItem('🔍 피드백 분석하기 (GPT)', 'analyzeFeedbacks')
+    .addItem('🧪 GPT 연결 테스트', 'testGPTAnalysis')
+    .addItem('📊 분석 대기 상태 확인', 'checkPendingFeedbacks')
+    .addItem('🔄 모든 상태 초기화 (대기로)', 'resetAllToPending')
+    .addSeparator()
+    .addItem('⏰ 자동 실행 설정', 'createDailyTrigger')
+    .addToUi();
+}
+
+// 앱스토어 리뷰 가져오기 (3점 이하만)
+function fetchAppStoreReviews() {
+  Logger.log('=== fetchAppStoreReviews 시작 ===');
+  
+  try {
+    // RSS 피드 URL (한국 App Store)
+    const appId = '앱아이디를 넣어주세요'; // <- 제품 앱 아이디 
+    const rssUrl = 'https://itunes.apple.com/kr/rss/customerreviews/id=' + appId + '/sortBy=mostRecent/json';
+    
+    Logger.log('Step 1: 리뷰 가져오는 중: ' + rssUrl);
+    
+    // API 호출
+    Logger.log('Step 2: UrlFetchApp 호출 시작');
+    const response = UrlFetchApp.fetch(rssUrl);
+    Logger.log('Step 3: UrlFetchApp 호출 완료');
+    
+    const jsonText = response.getContentText();
+    Logger.log('Step 4: JSON 텍스트 길이: ' + jsonText.length);
+    
+    const data = JSON.parse(jsonText);
+    Logger.log('Step 5: JSON 파싱 완료');
+    
+    // 실제 데이터 구조 확인을 위한 로그
+    Logger.log('전체 데이터 키: ' + Object.keys(data).join(', '));
+    Logger.log('feed 존재 여부: ' + (data.feed ? 'O' : 'X'));
+    
+    Logger.log('Step 6: 스프레드시트 가져오기 시작');
+    // 시트 가져오기
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    Logger.log('Step 7: 스프레드시트 이름: ' + ss.getName());
+    
+    let sheet = ss.getSheetByName('원본 피드백');
+    Logger.log('Step 8: 원본 피드백 시트 존재: ' + (sheet ? 'O' : 'X'));
+    
+    // 시트가 없으면 생성
+    if (!sheet) {
+      Logger.log('Step 9: 새 시트 생성 시작');
+      sheet = ss.insertSheet('원본 피드백');
+      sheet.appendRow(['날짜', '출처', '버전', '원문', '평점', '분석상태', '작성자', '제목']);
+      Logger.log('Step 10: 새 시트 생성 완료');
+    }
+    
+    
+    // 리뷰 데이터 확인 (여러 가능성 체크)
+    let reviews = [];
+    
+    if (data.feed && data.feed.entry) {
+      Logger.log('feed.entry 발견! 개수: ' + data.feed.entry.length);
+      reviews = data.feed.entry;
+    } else if (data.entry) {
+      Logger.log('entry 발견! 개수: ' + data.entry.length);
+      reviews = data.entry;
+    } else {
+      Logger.log('사용 가능한 데이터 구조:');
+      Logger.log(JSON.stringify(data, null, 2).substring(0, 1000));
+      SpreadsheetApp.getUi().alert('리뷰 데이터를 찾을 수 없습니다.\n\n실행 로그를 확인해주세요 (보기 > 로그)');
+      return;
+    }
+    
+    // 첫 번째 항목이 앱 정보인지 확인
+    if (reviews.length > 0 && reviews[0].author && reviews[0].author.name) {
+      const firstAuthor = reviews[0].author.name.label || '';
+      if (firstAuthor === 'iTunes Store') {
+        Logger.log('첫 항목은 앱 정보 - 제외');
+        reviews = reviews.slice(1);
+      }
+    }
+    
+    Logger.log('전체 리뷰 개수: ' + reviews.length);
+    
+    if (reviews.length === 0) {
+      SpreadsheetApp.getUi().alert('가져올 리뷰가 없습니다.');
+      return;
+    }
+    
+    let addedCount = 0;
+    let filteredCount = 0;
+    
+    // 기존 리뷰 제목 가져오기 (중복 방지)
+    const existingData = sheet.getDataRange().getValues();
+    const existingTitles = new Set();
+    for (let i = 1; i < existingData.length; i++) {
+      if (existingData[i][7]) {
+        existingTitles.add(existingData[i][7]);
+      }
+    }
+    
+    // 각 리뷰 처리
+    for (let i = 0; i < reviews.length; i++) {
+      const review = reviews[i];
+      
+      // 안전하게 데이터 추출
+      const title = (review.title && review.title.label) ? review.title.label : '';
+      const content = (review.content && review.content.label) ? review.content.label : '';
+      const author = (review.author && review.author.name && review.author.name.label) ? review.author.name.label : '익명';
+      const ratingStr = (review['im:rating'] && review['im:rating'].label) ? review['im:rating'].label : '0';
+      const rating = parseInt(ratingStr);
+      const version = (review['im:version'] && review['im:version'].label) ? review['im:version'].label : '알 수 없음';
+      const updated = (review.updated && review.updated.label) ? new Date(review.updated.label) : new Date();
+      
+      // 빈 리뷰 건너뛰기
+      if (!content && !title) {
+        continue;
+      }
+      
+      // 3점 이하만 필터링
+      if (rating > 3) {
+        filteredCount = filteredCount + 1;
+        Logger.log('4점 이상 리뷰 건너뛰기 (' + rating + '점): ' + title);
+        continue;
+      }
+      
+      // 중복 체크
+      const uniqueKey = title + '|||' + content.substring(0, 50);
+      if (existingTitles.has(uniqueKey)) {
+        Logger.log('중복 리뷰 건너뛰기: ' + title);
+        continue;
+      }
+      
+      sheet.appendRow([
+        updated,
+        'App Store',
+        version,
+        content,
+        rating,
+        '대기',
+        author,
+        title
+      ]);
+      
+      existingTitles.add(uniqueKey);
+      addedCount = addedCount + 1;
+      Logger.log('추가됨 (' + rating + '점): ' + title);
+    }
+    
+    Logger.log('전체 리뷰: ' + reviews.length + '개');
+    Logger.log('4-5점 필터링: ' + filteredCount + '개');
+    Logger.log('3점 이하 새로 추가: ' + addedCount + '개');
+    
+    SpreadsheetApp.getUi().alert(
+      '✅ 리뷰 수집 완료!\n\n' +
+      '전체: ' + reviews.length + '개\n' +
+      '4-5점 제외: ' + filteredCount + '개\n' +
+      '3점 이하 추가: ' + addedCount + '개'
+    );
+    
+  } catch (error) {
+    Logger.log('오류 발생: ' + error.toString());
+    Logger.log('스택: ' + error.stack);
+    SpreadsheetApp.getUi().alert('오류 발생: ' + error.toString() + '\n\n실행 로그를 확인해주세요.');
+  }
+}
+
+// GPT API 호출 함수
+function callGPT(feedbackText) {
+  const apiKey = PropertiesService.getScriptProperties().getProperty('OPENAI_API_KEY');
+  
+  if (!apiKey) {
+    throw new Error('OpenAI API 키가 설정되지 않았습니다.');
+  }
+  
+  const payload = {
+    model: "gpt-4o-mini",
+    messages: [
+      {
+        role: "system",
+        content: "당신은 제품 피드백 분석 전문가입니다. 사용자의 불만사항을 정확히 파악하고 개선방안을 제시합니다. 항상 JSON 형식으로만 응답하세요."
+      },
+      {
+        role: "user",
+        content: "다음 앱 리뷰를 분석해주세요:\n\n" + feedbackText + "\n\n다음 JSON 형식으로 응답해주세요:\n{\n  \"카테고리\": [\"기능개선\", \"버그\", \"UX/UI\", \"성능\", \"가격\", \"기타\" 중 1개 이상],\n  \"감정\": \"긍정\", \"부정\", \"중립\" 중 하나,\n  \"주요이슈\": \"핵심 불만사항을 한 문장으로\",\n  \"관련기능\": \"해당하는 기능이나 화면 (예: 로그인, 결제, 검색 등)\",\n  \"우선순위\": \"상\", \"중\", \"하\" 중 하나 (심각도 기준),\n  \"제안사항\": \"구체적인 개선 방안\"\n}"
+      }
+    ],
+    response_format: { type: "json_object" },
+    temperature: 0.3
+  };
+  
+  const options = {
+    method: 'post',
+    contentType: 'application/json',
+    headers: {
+      'Authorization': 'Bearer ' + apiKey
+    },
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true
+  };
+  
+  try {
+    const response = UrlFetchApp.fetch('https://api.openai.com/v1/chat/completions', options);
+    const responseCode = response.getResponseCode();
+    
+    if (responseCode !== 200) {
+      Logger.log('API 오류 응답: ' + response.getContentText());
+      throw new Error('OpenAI API 오류: ' + responseCode);
+    }
+    
+    const result = JSON.parse(response.getContentText());
+    
+    if (!result.choices || !result.choices[0] || !result.choices[0].message) {
+      throw new Error('예상치 못한 API 응답 형식');
+    }
+    
+    const content = result.choices[0].message.content;
+    return JSON.parse(content);
+    
+  } catch (e) {
+    Logger.log('GPT 호출 오류: ' + e.toString());
+    throw e;
+  }
+}
+
+// 피드백 분석 실행
+function analyzeFeedbacks() {
+  const apiKey = PropertiesService.getScriptProperties().getProperty('OPENAI_API_KEY');
+  
+  if (!apiKey) {
+    SpreadsheetApp.getUi().alert(
+      'OpenAI API 키를 먼저 설정해주세요!\n\n' +
+      '1. ⚙️ 프로젝트 설정 클릭\n' +
+      '2. 스크립트 속성 섹션에서\n' +
+      '3. 속성 추가 클릭\n' +
+      '4. 속성: OPENAI_API_KEY\n' +
+      '5. 값: sk-proj-xxxxx (발급받은 키)'
+    );
+    return;
+  }
+  
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const feedbackSheet = ss.getSheetByName('원본 피드백');
+  
+  if (!feedbackSheet) {
+    SpreadsheetApp.getUi().alert('원본 피드백 시트가 없습니다. 먼저 리뷰를 가져와주세요.');
+    return;
+  }
+  
+  const data = feedbackSheet.getDataRange().getValues();
+  
+  // 분석 결과 시트 생성 또는 가져오기
+  let analysisSheet = ss.getSheetByName('분석 결과');
+  if (!analysisSheet) {
+    analysisSheet = ss.insertSheet('분석 결과');
+    analysisSheet.appendRow([
+      '날짜', 
+      '평점', 
+      '원문', 
+      '카테고리', 
+      '감정', 
+      '주요이슈', 
+      '관련기능', 
+      '우선순위', 
+      '제안사항'
+    ]);
+    
+    // 헤더 스타일링
+    const headerRange = analysisSheet.getRange(1, 1, 1, 9);
+    headerRange.setBackground('#4285f4');
+    headerRange.setFontColor('#ffffff');
+    headerRange.setFontWeight('bold');
+  }
+  
+  let analyzedCount = 0;
+  let skippedCount = 0;
+  let errorCount = 0;
+  
+  const ui = SpreadsheetApp.getUi();
+  
+  for (let i = 1; i < data.length; i++) {
+    const status = data[i][5]; // 분석상태 컬럼
+    
+    if (status === '대기') {
+      const feedbackText = data[i][3]; // 원문
+      const rating = data[i][4]; // 평점
+      const date = data[i][0]; // 날짜
+      
+      // 너무 짧은 리뷰는 건너뛰기
+      if (!feedbackText || feedbackText.length < 10) {
+        feedbackSheet.getRange(i + 1, 6).setValue('스킵(짧음)');
+        skippedCount = skippedCount + 1;
+        continue;
+      }
+      
+      try {
+        Logger.log('분석 중 (' + (i) + '/' + (data.length - 1) + '): ' + feedbackText.substring(0, 30) + '...');
+        
+        const analysis = callGPT(feedbackText);
+        
+        // 분석 결과 시트에 추가
+        analysisSheet.appendRow([
+          date,
+          rating,
+          feedbackText,
+          Array.isArray(analysis.카테고리) ? analysis.카테고리.join(', ') : analysis.카테고리,
+          analysis.감정,
+          analysis.주요이슈,
+          analysis.관련기능,
+          analysis.우선순위,
+          analysis.제안사항
+        ]);
+        
+        // 원본 시트 분석상태 업데이트
+        feedbackSheet.getRange(i + 1, 6).setValue('완료');
+        feedbackSheet.getRange(i + 1, 6).setBackground('#d9ead3');
+        
+        analyzedCount = analyzedCount + 1;
+        
+        // API 제한 방지
+        Utilities.sleep(1200);
+        
+      } catch (e) {
+        Logger.log('분석 오류 (' + i + '): ' + e.toString());
+        feedbackSheet.getRange(i + 1, 6).setValue('오류: ' + e.message.substring(0, 20));
+        feedbackSheet.getRange(i + 1, 6).setBackground('#f4cccc');
+        errorCount = errorCount + 1;
+      }
+    }
+  }
+  
+  // 결과 알림
+  const message = 
+    '✅ 분석 완료!\n\n' +
+    '✓ 분석 완료: ' + analyzedCount + '개\n' +
+    '- 건너뜀: ' + skippedCount + '개\n' +
+    (errorCount > 0 ? ('⚠ 오류: ' + errorCount + '개\n') : '') +
+    '\n"분석 결과" 시트를 확인해주세요!';
+  
+  ui.alert(message);
+  
+  // 분석 결과 시트로 이동
+  ss.setActiveSheet(analysisSheet);
+}
+
+// 단일 리뷰 테스트
+function testGPTAnalysis() {
+  const testFeedback = "앱이 너무 자주 멈춰요. 로그인할 때마다 오류가 나서 짜증납니다. 빨리 고쳐주세요!";
+  
+  try {
+    Logger.log('테스트 피드백: ' + testFeedback);
+    const result = callGPT(testFeedback);
+    Logger.log('분석 결과: ' + JSON.stringify(result, null, 2));
+    SpreadsheetApp.getUi().alert('✅ GPT 분석 테스트 성공!\n\n실행 로그를 확인해주세요.');
+  } catch (e) {
+    SpreadsheetApp.getUi().alert('❌ 테스트 실패: ' + e.toString());
+  }
+}
+
+// 분석 대기 중인 피드백 확인
+function checkPendingFeedbacks() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const feedbackSheet = ss.getSheetByName('원본 피드백');
+  
+  if (!feedbackSheet) {
+    SpreadsheetApp.getUi().alert('원본 피드백 시트가 없습니다.');
+    return;
+  }
+  
+  const data = feedbackSheet.getDataRange().getValues();
+  let pendingCount = 0;
+  let completedCount = 0;
+  let otherCount = 0;
+  
+  Logger.log('=== 피드백 상태 확인 ===');
+  
+  for (let i = 1; i < data.length; i++) {
+    const status = data[i][5];
+    const content = data[i][3];
+    
+    Logger.log('행 ' + (i+1) + ': 상태="' + status + '", 내용 길이=' + (content ? content.length : 0));
+    
+    if (status === '대기') {
+      pendingCount++;
+    } else if (status === '완료') {
+      completedCount++;
+    } else {
+      otherCount++;
+    }
+  }
+  
+  const message = 
+    '📊 피드백 상태\n\n' +
+    '전체: ' + (data.length - 1) + '개\n' +
+    '대기: ' + pendingCount + '개\n' +
+    '완료: ' + completedCount + '개\n' +
+    '기타: ' + otherCount + '개\n\n' +
+    '로그에서 자세한 내용을 확인하세요.';
+  
+  SpreadsheetApp.getUi().alert(message);
+}
+
+// 모든 피드백 상태를 '대기'로 초기화
+function resetAllToPending() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const feedbackSheet = ss.getSheetByName('원본 피드백');
+  
+  if (!feedbackSheet) {
+    SpreadsheetApp.getUi().alert('원본 피드백 시트가 없습니다.');
+    return;
+  }
+  
+  const data = feedbackSheet.getDataRange().getValues();
+  let resetCount = 0;
+  
+  for (let i = 1; i < data.length; i++) {
+    feedbackSheet.getRange(i + 1, 6).setValue('대기');
+    feedbackSheet.getRange(i + 1, 6).setBackground('#ffffff');
+    resetCount++;
+  }
+  
+  SpreadsheetApp.getUi().alert('✅ ' + resetCount + '개의 피드백 상태를 "대기"로 초기화했습니다.');
+}
+
+// 자동 실행 설정
+function createDailyTrigger() {
+  // 기존 트리거 삭제
+  const triggers = ScriptApp.getProjectTriggers();
+  for (let i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'fetchAppStoreReviews') {
+      ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
+  
+  // 매일 오전 9시 실행
+  ScriptApp.newTrigger('fetchAppStoreReviews')
+    .timeBased()
+    .atHour(9)
+    .everyDays(1)
+    .create();
+  
+  SpreadsheetApp.getUi().alert('매일 오전 9시 자동 실행이 설정되었습니다!');
+}
+
+```
